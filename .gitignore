@@ -1,0 +1,27 @@
+# Clés API et variables d'environnement (IMPORTANT pour la sécurité)
+.env
+.env.*
+
+# Fichiers cache Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Environnements virtuels
+venv/
+env/
+.venv/
+
+# Jupyter / Google Colab
+.ipynb_checkpoints/
+
+# Éditeurs (VS Code)
+.vscode/
+.idea/
+
+# Fichiers temporaires et données générées
+*.xyz
+*.cif
+*.log
+.DS_Store
+Thumbs.db

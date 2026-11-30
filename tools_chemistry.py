@@ -6,11 +6,9 @@ Sur Google Colab, installer d'abord les dépendances :
 
 import math
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
-
 import requests
 from ase.build import fcc111
 from ase.data import atomic_numbers, reference_states
-
 CATALYSIS_HUB_URL = "http://api.catalysis-hub.org/graphql"
 TIMEOUT_API_SECONDES = 5
 E_OPTIMUM_EV = -0.67      # Optimum de Sabatier pour l'adsorption de CO (eV)
