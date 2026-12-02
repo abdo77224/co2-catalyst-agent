@@ -19,6 +19,10 @@ TIMEOUT_API_SECONDES = 8
 E_OPTIMUM_EV = -0.67      # Optimum de Sabatier pour l'adsorption de CO (eV)
 SIGMA_SABATIER_EV = 0.35  # Largeur de la gaussienne (eV)
 
+# Plage d'énergies d'adsorption physiquement cohérente pour une adsorption gazeuse simple (eV)
+ENERGIE_ADSORPTION_MIN_EV = -4.0
+ENERGIE_ADSORPTION_MAX_EV = 1.0
+
 SOURCE_REELLE = "catalysis-hub (DFT réel)"
 SOURCE_FALLBACK = "fallback (littérature RPBE)"
 TYPE_ADSORPTION = "adsorption_verifiee"
@@ -212,12 +216,24 @@ def _cles_especes(brut) -> list[str]:
     return []
 
 
-def _est_adsorption_gazeuse(reactants, products, adsorbat_etoile: str) -> bool:
-    """Vérifie la forme A(gas) + * -> A* : réactifs = espèce gazeuse + site libre, produit = espèce adsorbée."""
-    reactifs = _cles_especes(reactants)
-    produits = _cles_especes(products)
+def _est_adsorption_gazeuse(reactants, products, adsorbat_etoile: str, energie: float) -> bool:
+    """Vérifie strictement une adsorption simple depuis la phase gazeuse : A(gas) + * -> A*.
+
+    Conditions cumulatives :
+      - `reactants` contient UNIQUEMENT l'espèce gazeuse correspondante (ex. 'COgas') et 'star' :
+        toute espèce parasite (H2O, H2, OH, ...) invalide la réaction ;
+      - `products` contient UNIQUEMENT l'espèce adsorbée `adsorbat_etoile` (ex. 'COstar') ;
+      - l'énergie est physiquement cohérente : -4.0 eV <= energie <= 1.0 eV.
+    """
     gaz_attendu = adsorbat_etoile.replace("star", "gas")
-    return sorted(reactifs) == sorted([gaz_attendu, "star"]) and produits == [adsorbat_etoile]
+    reactifs = sorted(_cles_especes(reactants))
+    produits = sorted(_cles_especes(products))
+
+    if reactifs != sorted([gaz_attendu, "star"]):
+        return False
+    if produits != [adsorbat_etoile]:
+        return False
+    return ENERGIE_ADSORPTION_MIN_EV <= float(energie) <= ENERGIE_ADSORPTION_MAX_EV
 
 
 def _construire_equation(noeud: dict) -> str:
@@ -269,12 +285,18 @@ def _requete_graphql(adsorbat_etoile: str, premiers: int) -> list[dict]:
         formule = noeud.get("surfaceComposition") or noeud.get("chemicalComposition")
         if energie is None or not formule:
             continue
-        verifiee = _est_adsorption_gazeuse(noeud.get("reactants"), noeud.get("products"), adsorbat_etoile)
+        try:
+            energie_ev = float(energie)
+        except (TypeError, ValueError):
+            continue
+        verifiee = _est_adsorption_gazeuse(
+            noeud.get("reactants"), noeud.get("products"), adsorbat_etoile, energie_ev
+        )
         resultats.append(
             {
                 "formule": str(formule),
                 "facette": str(noeud.get("facet") or "inconnue"),
-                "energie_adsorption": float(energie),
+                "energie_adsorption": energie_ev,
                 "adsorbat": adsorbat_etoile.replace("star", ""),
                 "source": SOURCE_REELLE,
                 "equation": _construire_equation(noeud),
@@ -314,8 +336,8 @@ def rechercher_catalyseurs_catalysishub(limite: int = 10, exclus: list[str] | No
     """Récupère des surfaces catalytiques et leur reactionEnergy pour CO/CO2.
 
     Utilise l'API GraphQL de Catalysis-Hub (timeout de 8 s). Les adsorptions vérifiées depuis la
-    phase gazeuse (A(g) + * -> A*) sont prioritaires, puis l'adsorbat CO avant CO2 (le score de
-    Sabatier est défini pour la liaison du CO). Si l'API échoue, dépasse le délai ou ne renvoie
+    phase gazeuse (A(g) + * -> A*, sans espèce parasite, énergie entre -4.0 et 1.0 eV) sont
+    prioritaires, puis l'adsorbat CO avant CO2. Si l'API échoue, dépasse le délai ou ne renvoie
     rien d'exploitable, bascule sur le jeu de secours intégré.
 
     Args:
@@ -357,8 +379,20 @@ def rechercher_catalyseurs_catalysishub(limite: int = 10, exclus: list[str] | No
 # --------------------------------------------------------------------------- #
 # Score de Sabatier et structures ASE
 # --------------------------------------------------------------------------- #
-def calculer_score_sabatier(energie_adsorption: float) -> float:
-    """Score de Sabatier entre 0 et 1 : gaussienne centrée sur l'optimum de -0.67 eV."""
+def calculer_score_sabatier(
+    energie_adsorption: float,
+    adsorbat: str = "CO",
+    type_energie: str = TYPE_ADSORPTION,
+) -> float | None:
+    """Score de Sabatier entre 0 et 1 : gaussienne centrée sur l'optimum de -0.67 eV.
+
+    L'optimum de -0.67 eV n'est scientifiquement valide que pour l'adsorption vérifiée du CO
+    (adsorbat == "CO" et type_energie == "adsorption_verifiee"). Dans tous les autres cas,
+    la fonction retourne None (énergie non confirmée pour le modèle de Sabatier CO) plutôt
+    que de calculer un score trompeur.
+    """
+    if str(adsorbat).strip() != "CO" or type_energie != TYPE_ADSORPTION:
+        return None
     ecart = float(energie_adsorption) - E_OPTIMUM_EV
     score = math.exp(-(ecart ** 2) / (2 * SIGMA_SABATIER_EV ** 2))
     return round(max(0.0, min(1.0, score)), 6)
@@ -409,21 +443,36 @@ if __name__ == "__main__":
     print("=== Test 1 : rechercher_catalyseurs_catalysishub ===")
     candidats = rechercher_catalyseurs_catalysishub(limite=5, exclus=["Au"])
     for c in candidats:
+        score = calculer_score_sabatier(c["energie_adsorption"], c["adsorbat"], c["type_energie"])
+        score_txt = f"{score:.4f}" if score is not None else "None (énergie non confirmée)"
         print(f"  {c['formule']:<8} ({c['facette']:<6}) E = {c['energie_adsorption']:+.3f} eV  "
-              f"[{c['adsorbat']}] {c['type_energie']}")
+              f"[{c['adsorbat']}] {c['type_energie']} | Sabatier = {score_txt}")
         print(f"      source : {c['source']} | équation : {c['equation']} | pub_id : {c['pub_id']}")
 
     print("\n=== Test 2 : calculer_score_sabatier ===")
     for e in (-0.67, -0.30, -1.30, 0.0):
-        print(f"  E = {e:+.2f} eV -> score = {calculer_score_sabatier(e):.4f}")
+        print(f"  CO vérifié   E = {e:+.2f} eV -> score = {calculer_score_sabatier(e):.4f}")
+    print(f"  CO2 vérifié  E = -0.67 eV -> {calculer_score_sabatier(-0.67, 'CO2', 'adsorption_verifiee')}")
+    print(f"  CO réaction générale E = -0.67 eV -> {calculer_score_sabatier(-0.67, 'CO', 'reaction_generale')}")
 
-    print("\n=== Test 3 : generer_structure_ase ===")
+    print("\n=== Test 3 : _est_adsorption_gazeuse ===")
+    cas = [
+        ("CO(g) + * -> CO*", '{"COgas": 1.0, "star": 1.0}', '{"COstar": 1.0}', -0.5),
+        ("espèce parasite H2O", '{"COgas": 1.0, "H2Ogas": 1.0, "star": 1.0}', '{"COstar": 1.0}', -0.5),
+        ("produit parasite", '{"COgas": 1.0, "star": 1.0}', '{"COstar": 1.0, "H2gas": 1.0}', -0.5),
+        ("énergie hors plage", '{"COgas": 1.0, "star": 1.0}', '{"COstar": 1.0}', -5.2),
+    ]
+    for libelle, reactifs, produits, energie in cas:
+        resultat = _est_adsorption_gazeuse(reactifs, produits, "COstar", energie)
+        print(f"  {libelle:<22} -> {resultat}")
+
+    print("\n=== Test 4 : generer_structure_ase ===")
     for metal in ("Cu", "Zn"):
         info = generer_structure_ase(metal)
         print(f"  {info['symbole']}: {info['nombre_atomes']} atomes, "
               f"a = {info['parametre_maille']} Å, cellule = {info['dimensions_cellule']}")
 
-    print("\n=== Test 4 : obtenir_proprietes_metal ===")
+    print("\n=== Test 5 : obtenir_proprietes_metal ===")
     for formule in ("Cu", "Cu3Au", "Cu2O", "GaCu"):
         p = obtenir_proprietes_metal(formule)
         print(f"  {formule:<6} coût max = {p['cout_usd_kg']} USD/kg ({p['categorie_cout']}), "

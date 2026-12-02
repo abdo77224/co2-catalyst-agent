@@ -257,20 +257,27 @@ def noeud_planificateur(state: CatalystState) -> dict:
 # c) Générateur
 # --------------------------------------------------------------------------- #
 def _classer_candidats(candidats: list[dict]) -> list[dict]:
-    """Enrichit les candidats (score de Sabatier, coût) et les trie par score composite décroissant.
+    """Enrichit les candidats (score de Sabatier strict CO, coût) et les trie par score composite décroissant.
 
-    score_composite = score de Sabatier + BONUS_COUT_FAIBLE si la catégorie de coût est "faible"
-    et que tous les métaux de la formule sont documentés dans le référentiel.
+    Si l'énergie n'est pas une adsorption vérifiée de CO, calculer_score_sabatier retourne None :
+    le score préliminaire et le bonus de coût sont mis à 0.0 et sabatier_valide = False.
     """
     enrichis = []
     for c in candidats:
         proprietes = obtenir_proprietes_metal(c["formule"])
-        score = calculer_score_sabatier(c["energie_adsorption"])
+        score_brut = calculer_score_sabatier(
+            c["energie_adsorption"],
+            c.get("adsorbat", "CO"),
+            c.get("type_energie", "reaction_generale"),
+        )
+        sabatier_valide = score_brut is not None
+        score = score_brut if sabatier_valide else 0.0
         cout_faible = proprietes["categorie_cout"] == "faible" and proprietes["donnees_completes"]
-        bonus = BONUS_COUT_FAIBLE if cout_faible else 0.0
+        bonus = BONUS_COUT_FAIBLE if (sabatier_valide and cout_faible) else 0.0
         enrichis.append(
             {
                 **c,
+                "sabatier_valide": sabatier_valide,
                 "score_sabatier_prelim": score,
                 "categorie_cout": proprietes["categorie_cout"],
                 "cout_usd_kg": proprietes["cout_usd_kg"],
@@ -281,6 +288,7 @@ def _classer_candidats(candidats: list[dict]) -> list[dict]:
         )
     enrichis.sort(
         key=lambda c: (
+            not c["sabatier_valide"],
             -c["score_composite"],
             -c["score_sabatier_prelim"],
             c.get("type_energie") != TYPE_ADSORPTION,
@@ -304,21 +312,35 @@ def noeud_generateur(state: CatalystState) -> dict:
     candidats = _classer_candidats(bruts)
     sources = ", ".join(sorted({c.get("source", "inconnue") for c in candidats}))
 
-    lignes_top = [
-        f"Top {rang} : {c['formule']} ({c['facette']}) | E_ads = {c['energie_adsorption']:+.3f} eV | "
-        f"Sabatier = {c['score_sabatier_prelim']:.3f} | bonus coût = +{c['bonus_cout']:.2f} | "
-        f"composite = {c['score_composite']:.3f} | coût = {c['categorie_cout']} ({_fmt_cout(c['cout_usd_kg'])}) | "
-        f"{c.get('type_energie', 'n/d')}"
-        for rang, c in enumerate(candidats[:TAILLE_TOP], start=1)
-    ]
+    lignes_top = []
+    for rang, c in enumerate(candidats[:TAILLE_TOP], start=1):
+        statut_sab = (
+            f"Sabatier = {c['score_sabatier_prelim']:.3f} | bonus coût = +{c['bonus_cout']:.2f} | "
+            f"composite = {c['score_composite']:.3f}"
+            if c["sabatier_valide"]
+            else "[énergie non confirmée pour Sabatier CO]"
+        )
+        lignes_top.append(
+            f"Top {rang} : {c['formule']} ({c['facette']}) | E_ads = {c['energie_adsorption']:+.3f} eV | "
+            f"{statut_sab} | coût = {c['categorie_cout']} ({_fmt_cout(c['cout_usd_kg'])}) | "
+            f"{c.get('type_energie', 'n/d')}"
+        )
 
-    liste = "\n".join(
-        f"{rang}. formule={c['formule']} | facette={c['facette']} | E_ads={c['energie_adsorption']:+.3f} eV | "
-        f"score_sabatier={c['score_sabatier_prelim']:.3f} | bonus_cout={c['bonus_cout']:.2f} | "
-        f"score_composite={c['score_composite']:.3f} | cout={_fmt_cout(c['cout_usd_kg'])} ({c['categorie_cout']}) | "
-        f"abondance={c['abondance']} | type_energie={c.get('type_energie', 'n/d')} | source={c.get('source', 'n/d')}"
-        for rang, c in enumerate(candidats, start=1)
-    )
+    lignes_llm = []
+    for rang, c in enumerate(candidats, start=1):
+        info_sab = (
+            f"score_sabatier={c['score_sabatier_prelim']:.3f} | bonus_cout={c['bonus_cout']:.2f} | "
+            f"score_composite={c['score_composite']:.3f} | sabatier_valide=True"
+            if c["sabatier_valide"]
+            else "score_sabatier=N/A [énergie non confirmée pour Sabatier CO] | sabatier_valide=False"
+        )
+        lignes_llm.append(
+            f"{rang}. formule={c['formule']} | facette={c['facette']} | E_ads={c['energie_adsorption']:+.3f} eV | "
+            f"{info_sab} | cout={_fmt_cout(c['cout_usd_kg'])} ({c['categorie_cout']}) | "
+            f"abondance={c['abondance']} | adsorbat={c.get('adsorbat', 'n/d')} | "
+            f"type_energie={c.get('type_energie', 'n/d')} | source={c.get('source', 'n/d')}"
+        )
+    liste = "\n".join(lignes_llm)
 
     choisi: dict | None = None
     justification = ""
@@ -328,9 +350,10 @@ def noeud_generateur(state: CatalystState) -> dict:
             ChoixCandidat,
             "Tu es un expert en catalyse hétérogène. Tu sélectionnes, parmi une liste classée par score composite "
             "décroissant (score de Sabatier + bonus de coût faible), le meilleur candidat catalytique pour la CO2RR "
-            "selon la stratégie donnée. Tu peux t'écarter du premier rang uniquement si la stratégie ou le feedback "
-            "le justifie. Tu dois recopier exactement la formule et la facette d'un élément de la liste, et ne jamais "
-            "inventer de donnée de coût.",
+            "selon la stratégie donnée. Privilégie impérativement les candidats dont l'énergie d'adsorption CO est "
+            "vérifiée (sabatier_valide=True). Tu peux t'écarter du premier rang uniquement si la stratégie ou le "
+            "feedback le justifie. Tu dois recopier exactement la formule et la facette d'un élément de la liste, et "
+            "ne jamais inventer de donnée de coût.",
             f"Objectif : {state.get('objectif', '')}\n"
             f"Stratégie courante : {state.get('strategie', '')}\n"
             f"Feedback précédent : {state.get('feedback', '') or 'aucun'}\n\n"
@@ -364,7 +387,7 @@ def noeud_generateur(state: CatalystState) -> dict:
 # d) Simulateur
 # --------------------------------------------------------------------------- #
 def noeud_simulateur(state: CatalystState) -> dict:
-    """Calcule le score de Sabatier et génère la structure ASE du candidat sélectionné."""
+    """Calcule le score de Sabatier (si adsorption CO vérifiée) et génère la structure ASE."""
     candidat = state.get("candidat_selectionne") or {}
     if "energie_adsorption" not in candidat:
         return {
@@ -372,7 +395,13 @@ def noeud_simulateur(state: CatalystState) -> dict:
             "historique_logs": _logs(state, "simulateur", "Aucun candidat à simuler : score fixé à 0.0."),
         }
 
-    score = calculer_score_sabatier(candidat["energie_adsorption"])
+    score_brut = calculer_score_sabatier(
+        candidat["energie_adsorption"],
+        candidat.get("adsorbat", "CO"),
+        candidat.get("type_energie", "reaction_generale"),
+    )
+    sabatier_valide = score_brut is not None
+    score = score_brut if sabatier_valide else 0.0
 
     structure: dict = {}
     symbole_utilise = ""
@@ -384,7 +413,12 @@ def noeud_simulateur(state: CatalystState) -> dict:
         except (ValueError, KeyError, TypeError):
             continue
 
-    enrichi = {**candidat, "score_sabatier": score, "structure_ase": structure}
+    enrichi = {
+        **candidat,
+        "score_sabatier": score,
+        "sabatier_valide": sabatier_valide,
+        "structure_ase": structure,
+    }
     if structure:
         detail = (
             f"structure ASE générée pour {symbole_utilise} : {structure['nombre_atomes']} atomes, "
@@ -393,12 +427,25 @@ def noeud_simulateur(state: CatalystState) -> dict:
     else:
         detail = "aucun symbole chimique exploitable pour générer une structure ASE."
 
+    if sabatier_valide:
+        log_score = (
+            f"Score de Sabatier de {candidat['formule']} : {score:.4f} "
+            f"(E_ads = {candidat['energie_adsorption']:+.3f} eV)."
+        )
+    else:
+        log_score = (
+            f"Calcul de Sabatier (-0.67 eV) bloqué pour {candidat['formule']} : l'énergie "
+            f"({candidat['energie_adsorption']:+.3f} eV, adsorbat={candidat.get('adsorbat', 'n/d')}, "
+            f"type={candidat.get('type_energie', 'n/d')}) n'est pas une adsorption vérifiée de CO "
+            "depuis la phase gazeuse (score fixé à 0.0)."
+        )
+
     return {
         "score_sabatier": score,
         "candidat_selectionne": enrichi,
         "historique_logs": _logs(
             state, "simulateur",
-            f"Score de Sabatier de {candidat['formule']} : {score:.4f} (E_ads = {candidat['energie_adsorption']:+.3f} eV).",
+            log_score,
             detail.capitalize(),
         ),
     }
@@ -436,9 +483,37 @@ def noeud_evaluateur(state: CatalystState) -> dict:
         }
 
     formule = candidat["formule"]
+    proprietes = obtenir_proprietes_metal(formule)
+
+    # Blocage scientifique immédiat si l'énergie d'adsorption CO n'est pas confirmée
+    if not candidat.get("sabatier_valide", False):
+        feedback = "Énergie d'adsorption CO non confirmée : impossible d'appliquer le critère de Sabatier CO (-0.67 eV)."
+        rejetes = list(state.get("candidats_rejetes", []))
+        if formule not in rejetes:
+            rejetes.append(formule)
+        return {
+            "decision_durabilite": "rejete",
+            "feedback": feedback,
+            "candidats_rejetes": rejetes,
+            "candidat_selectionne": {
+                **candidat,
+                "proprietes_objectives": proprietes,
+                "evaluation": {
+                    "durabilite": NON_DOCUMENTE,
+                    "stabilite_electrochimique": proprietes["stabilite_co2rr"],
+                    "cout": f"{proprietes['categorie_cout']} ({_fmt_cout(proprietes['cout_usd_kg'])})",
+                    "activite_ok": False,
+                    "decision_llm": "rejete",
+                },
+            },
+            "historique_logs": _logs(
+                state, "evaluateur",
+                f"Candidat {formule} REJETÉ automatiquement. Feedback : {feedback}",
+            ),
+        }
+
     energie = float(candidat["energie_adsorption"])
     activite_ok = score >= SEUIL_ACTIVITE
-    proprietes = obtenir_proprietes_metal(formule)
 
     try:
         evaluation = _interroger(
@@ -521,6 +596,7 @@ def noeud_rapport(state: CatalystState) -> dict:
     candidat = state.get("candidat_selectionne") or {}
     accepte = state.get("decision_durabilite") == "accepte"
     score = state.get("score_sabatier", 0.0)
+    sabatier_valide = candidat.get("sabatier_valide", False)
     iteration = state.get("iteration", 0)
     evaluation = candidat.get("evaluation", {})
     structure = candidat.get("structure_ase", {})
@@ -534,6 +610,11 @@ def noeud_rapport(state: CatalystState) -> dict:
     equation = candidat.get("equation", NON_DOCUMENTE)
     pub_id = candidat.get("pub_id", NON_DOCUMENTE)
     donnees_objectives = _formater_proprietes(proprietes) if proprietes else "Aucune donnée objective disponible."
+    score_texte = (
+        _fmt(score, 4)
+        if sabatier_valide
+        else "Non calculé (énergie d'adsorption CO non confirmée)"
+    )
 
     try:
         redaction = _interroger(
@@ -545,7 +626,7 @@ def noeud_rapport(state: CatalystState) -> dict:
             f"Objectif : {state.get('objectif', '')}\n"
             f"Verdict : {'catalyseur validé' if accepte else 'aucun catalyseur validé après ' + str(iteration) + ' itération(s)'}\n"
             f"Candidat : {formule} (facette {candidat.get('facette', 'n/d')})\n"
-            f"E_ads : {_fmt(candidat.get('energie_adsorption'))} eV | Score de Sabatier : {_fmt(score, 4)}\n"
+            f"E_ads : {_fmt(candidat.get('energie_adsorption'))} eV | Score de Sabatier : {score_texte}\n"
             f"Source des données : {source} | Type d'énergie : {type_energie}\n"
             f"Équation : {equation} | pub_id : {pub_id}\n"
             f"Données physico-chimiques objectives :\n{donnees_objectives}\n"
@@ -558,7 +639,7 @@ def noeud_rapport(state: CatalystState) -> dict:
     except Exception:
         resume = (
             f"Le candidat {formule} a été {'validé' if accepte else 'identifié comme meilleur candidat sans validation complète'} "
-            f"après {iteration} itération(s), avec un score de Sabatier de {_fmt(score, 4)}."
+            f"après {iteration} itération(s)."
         )
         justification = evaluation.get("durabilite", "Justification non disponible (LLM indisponible).")
         perspectives = "Confirmer par des calculs DFT complets et des tests électrochimiques expérimentaux."
@@ -604,11 +685,12 @@ def noeud_rapport(state: CatalystState) -> dict:
                 "> ⚠️ Les valeurs proviennent du jeu de secours intégré (valeurs représentatives de la littérature), "
                 "et non d'un calcul DFT récupéré via Catalysis-Hub.",
             ]
-        if type_energie != TYPE_ADSORPTION:
+        if not sabatier_valide:
             lignes += [
                 "",
-                "> ⚠️ L'énergie correspond à une réaction générale et non à une adsorption simple depuis la phase "
-                "gazeuse : le score de Sabatier doit être interprété avec prudence.",
+                "> 🚫 **Calcul de Sabatier bloqué :** L'énergie disponible ne correspond pas à une adsorption "
+                "vérifiée de CO depuis la phase gazeuse (`CO(g) + * -> CO*`). Le critère de Sabatier (-0.67 eV) "
+                "n'a donc pas été appliqué.",
             ]
     else:
         lignes.append("Aucun candidat exploitable n'a pu être obtenu.")
@@ -616,8 +698,8 @@ def noeud_rapport(state: CatalystState) -> dict:
     lignes += [
         "",
         "## 3. Performance catalytique (principe de Sabatier)",
-        f"- Score de Sabatier : **{_fmt(score, 4)}** (seuil d'activité : {SEUIL_ACTIVITE})",
-        f"- Optimum de référence : {E_OPTIMUM_EV} eV",
+        f"- Score de Sabatier : **{score_texte}** (seuil d'activité : {SEUIL_ACTIVITE})",
+        f"- Optimum de référence : {E_OPTIMUM_EV} eV (valide uniquement pour CO adsorbé)",
         f"- Critère d'activité : {'satisfait' if evaluation.get('activite_ok') else 'non satisfait'}",
         "",
         "## 4. Structure cristalline (ASE)",
