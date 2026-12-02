@@ -3,6 +3,8 @@
 Chaque nœud prend l'état LangGraph (CatalystState) et retourne un dict de mise à jour.
 Le LLM (Gemini 2.5 Flash) est appelé avec des sorties structurées Pydantic ; en cas
 d'indisponibilité (quota, réseau), chaque nœud dispose d'un repli déterministe.
+Les données de coût, d'abondance et de stabilité proviennent du référentiel objectif
+de tools_chemistry.py : le LLM ne doit pas en inventer.
 """
 
 import os
@@ -18,8 +20,12 @@ from pydantic import BaseModel, Field
 from state import CatalystState
 from tools_chemistry import (
     E_OPTIMUM_EV,
+    NON_DOCUMENTE,
+    SOURCE_REELLE,
+    TYPE_ADSORPTION,
     calculer_score_sabatier,
     generer_structure_ase,
+    obtenir_proprietes_metal,
     rechercher_catalyseurs_catalysishub,
 )
 
@@ -27,7 +33,13 @@ MODELE_LLM = "gemini-2.5-flash"
 SEUIL_ACTIVITE = 0.65
 ITERATIONS_MAX = 3
 LIMITE_CANDIDATS = 10
-METAUX_COUTEUX = {"Pt", "Pd", "Rh", "Ir", "Ru", "Au", "Os", "Re", "Ag"}
+BONUS_COUT_FAIBLE = 0.15   # Bonus ajouté au score de Sabatier pour un coût "faible" (données complètes)
+TAILLE_TOP = 3
+
+LIBELLES_TYPE_ENERGIE = {
+    "adsorption_verifiee": "Adsorption depuis la phase gazeuse (vérifiée)",
+    "reaction_generale": "Réaction générale (adsorption gazeuse non vérifiée)",
+}
 
 MOTS_CLES_CHIMIE = (
     "cataly", "co2", "co₂", "réduction", "reduction", "électro", "electro", "matériau",
@@ -56,9 +68,9 @@ class ChoixCandidat(BaseModel):
 
 
 class EvaluationCatalyseur(BaseModel):
-    durabilite: str = Field(description="Évaluation de la durabilité (abondance, toxicité, recyclabilité, durée de vie).")
-    stabilite_electrochimique: str = Field(description="Stabilité en conditions CO2RR (potentiel, pH, dissolution, empoisonnement).")
-    cout: str = Field(description="Évaluation du coût et de la disponibilité du métal.")
+    durabilite: str = Field(description="Évaluation de la durabilité (abondance, toxicité, recyclabilité, durée de vie), fondée uniquement sur les données fournies.")
+    stabilite_electrochimique: str = Field(description="Stabilité en conditions CO2RR, fondée uniquement sur les données fournies.")
+    cout: str = Field(description="Évaluation du coût et de la disponibilité du métal, fondée uniquement sur les données fournies.")
     decision: Literal["accepte", "rejete"] = Field(description="Décision globale sur durabilité, stabilité et coût.")
     feedback: str = Field(description="Si rejet : consigne précise pour l'itération suivante ; sinon chaîne vide.")
 
@@ -124,6 +136,39 @@ def _fmt(valeur, decimales: int = 3) -> str:
         return f"{float(valeur):.{decimales}f}"
     except (TypeError, ValueError):
         return "n/d"
+
+
+def _fmt_cout(valeur) -> str:
+    """Formate un coût en USD/kg, ou 'non documenté' si la valeur est absente."""
+    if isinstance(valeur, (int, float)):
+        return f"{valeur:g} USD/kg"
+    return NON_DOCUMENTE
+
+
+def _cellule(valeur) -> str:
+    """Nettoie une valeur pour une cellule de tableau Markdown."""
+    return str(valeur).replace("|", "/").replace("\n", " ")
+
+
+def _formater_proprietes(proprietes: dict) -> str:
+    """Met en forme les données objectives d'un candidat pour un prompt ou un rapport."""
+    lignes = []
+    for symbole, p in proprietes.get("metaux", {}).items():
+        lignes.append(
+            f"- {symbole} : coût = {_fmt_cout(p.get('cout_usd_kg'))} (catégorie : {p.get('categorie_cout', 'inconnu')}) ; "
+            f"abondance = {p.get('abondance', 'inconnu')} ; stabilité CO2RR = {p.get('stabilite_co2rr', NON_DOCUMENTE)}"
+        )
+    if not lignes:
+        lignes.append(f"- Aucun métal identifié dans la formule : {NON_DOCUMENTE}.")
+    lignes.append(
+        f"- Synthèse (cas le plus défavorable) : coût max = {_fmt_cout(proprietes.get('cout_usd_kg'))}, "
+        f"catégorie de coût = {proprietes.get('categorie_cout', 'inconnu')}, "
+        f"abondance = {proprietes.get('abondance', 'inconnu')}"
+    )
+    non_documentes = proprietes.get("metaux_non_documentes", [])
+    if non_documentes:
+        lignes.append(f"- Métaux {NON_DOCUMENTE}s dans le référentiel : {', '.join(non_documentes)}.")
+    return "\n".join(lignes)
 
 
 # --------------------------------------------------------------------------- #
@@ -211,23 +256,68 @@ def noeud_planificateur(state: CatalystState) -> dict:
 # --------------------------------------------------------------------------- #
 # c) Générateur
 # --------------------------------------------------------------------------- #
+def _classer_candidats(candidats: list[dict]) -> list[dict]:
+    """Enrichit les candidats (score de Sabatier, coût) et les trie par score composite décroissant.
+
+    score_composite = score de Sabatier + BONUS_COUT_FAIBLE si la catégorie de coût est "faible"
+    et que tous les métaux de la formule sont documentés dans le référentiel.
+    """
+    enrichis = []
+    for c in candidats:
+        proprietes = obtenir_proprietes_metal(c["formule"])
+        score = calculer_score_sabatier(c["energie_adsorption"])
+        cout_faible = proprietes["categorie_cout"] == "faible" and proprietes["donnees_completes"]
+        bonus = BONUS_COUT_FAIBLE if cout_faible else 0.0
+        enrichis.append(
+            {
+                **c,
+                "score_sabatier_prelim": score,
+                "categorie_cout": proprietes["categorie_cout"],
+                "cout_usd_kg": proprietes["cout_usd_kg"],
+                "abondance": proprietes["abondance"],
+                "bonus_cout": bonus,
+                "score_composite": round(score + bonus, 4),
+            }
+        )
+    enrichis.sort(
+        key=lambda c: (
+            -c["score_composite"],
+            -c["score_sabatier_prelim"],
+            c.get("type_energie") != TYPE_ADSORPTION,
+        )
+    )
+    return enrichis
+
+
 def noeud_generateur(state: CatalystState) -> dict:
-    """Récupère des candidats via Catalysis-Hub puis sélectionne le meilleur selon la stratégie."""
-    candidats = rechercher_catalyseurs_catalysishub(
+    """Récupère des candidats via Catalysis-Hub, les classe (Sabatier + coût) et sélectionne le meilleur."""
+    bruts = rechercher_catalyseurs_catalysishub(
         limite=LIMITE_CANDIDATS, exclus=state.get("candidats_rejetes", [])
     )
-    if not candidats:
+    if not bruts:
         return {
             "candidats": [],
             "candidat_selectionne": {},
             "historique_logs": _logs(state, "generateur", "Aucun candidat disponible (tous exclus ou source vide)."),
         }
 
-    source = candidats[0].get("source", "inconnue")
+    candidats = _classer_candidats(bruts)
+    sources = ", ".join(sorted({c.get("source", "inconnue") for c in candidats}))
+
+    lignes_top = [
+        f"Top {rang} : {c['formule']} ({c['facette']}) | E_ads = {c['energie_adsorption']:+.3f} eV | "
+        f"Sabatier = {c['score_sabatier_prelim']:.3f} | bonus coût = +{c['bonus_cout']:.2f} | "
+        f"composite = {c['score_composite']:.3f} | coût = {c['categorie_cout']} ({_fmt_cout(c['cout_usd_kg'])}) | "
+        f"{c.get('type_energie', 'n/d')}"
+        for rang, c in enumerate(candidats[:TAILLE_TOP], start=1)
+    ]
+
     liste = "\n".join(
-        f"- formule={c['formule']} | facette={c['facette']} | E_ads={c['energie_adsorption']:+.3f} eV | "
-        f"score_sabatier_prelim={calculer_score_sabatier(c['energie_adsorption']):.3f} | adsorbat={c['adsorbat']}"
-        for c in candidats
+        f"{rang}. formule={c['formule']} | facette={c['facette']} | E_ads={c['energie_adsorption']:+.3f} eV | "
+        f"score_sabatier={c['score_sabatier_prelim']:.3f} | bonus_cout={c['bonus_cout']:.2f} | "
+        f"score_composite={c['score_composite']:.3f} | cout={_fmt_cout(c['cout_usd_kg'])} ({c['categorie_cout']}) | "
+        f"abondance={c['abondance']} | type_energie={c.get('type_energie', 'n/d')} | source={c.get('source', 'n/d')}"
+        for rang, c in enumerate(candidats, start=1)
     )
 
     choisi: dict | None = None
@@ -236,22 +326,24 @@ def noeud_generateur(state: CatalystState) -> dict:
     try:
         choix = _interroger(
             ChoixCandidat,
-            "Tu es un expert en catalyse hétérogène. Tu sélectionnes, parmi une liste fournie, le meilleur "
-            "candidat catalytique pour la CO2RR selon la stratégie donnée. Tu dois recopier exactement "
-            "la formule et la facette d'un élément de la liste.",
+            "Tu es un expert en catalyse hétérogène. Tu sélectionnes, parmi une liste classée par score composite "
+            "décroissant (score de Sabatier + bonus de coût faible), le meilleur candidat catalytique pour la CO2RR "
+            "selon la stratégie donnée. Tu peux t'écarter du premier rang uniquement si la stratégie ou le feedback "
+            "le justifie. Tu dois recopier exactement la formule et la facette d'un élément de la liste, et ne jamais "
+            "inventer de donnée de coût.",
             f"Objectif : {state.get('objectif', '')}\n"
             f"Stratégie courante : {state.get('strategie', '')}\n"
             f"Feedback précédent : {state.get('feedback', '') or 'aucun'}\n\n"
-            f"Candidats :\n{liste}",
+            f"Candidats classés :\n{liste}",
         )
         choisi = _trouver_candidat(candidats, choix.formule, choix.facette)
         justification = choix.justification
     except Exception:
         choisi = None
 
-    if choisi is None:  # repli : meilleur score de Sabatier
-        choisi = max(candidats, key=lambda c: calculer_score_sabatier(c["energie_adsorption"]))
-        justification = "Sélection de repli : candidat au meilleur score de Sabatier préliminaire."
+    if choisi is None:  # repli : meilleur score composite (premier de la liste ordonnée)
+        choisi = candidats[0]
+        justification = "Sélection de repli : candidat au meilleur score composite (Sabatier + coût)."
         origine = "repli"
 
     selection = {**choisi, "justification_selection": justification}
@@ -260,7 +352,8 @@ def noeud_generateur(state: CatalystState) -> dict:
         "candidat_selectionne": selection,
         "historique_logs": _logs(
             state, "generateur",
-            f"{len(candidats)} candidats récupérés (source : {source}).",
+            f"{len(candidats)} candidats récupérés et classés (source : {sources}).",
+            *lignes_top,
             f"Candidat sélectionné ({origine}) : {choisi['formule']} ({choisi['facette']}), "
             f"E_ads = {choisi['energie_adsorption']:+.3f} eV. {justification}",
         ),
@@ -314,15 +407,18 @@ def noeud_simulateur(state: CatalystState) -> dict:
 # --------------------------------------------------------------------------- #
 # e) Évaluateur
 # --------------------------------------------------------------------------- #
-def _evaluation_de_repli(formule: str) -> EvaluationCatalyseur:
-    """Évaluation déterministe minimale si le LLM est indisponible."""
-    couteux = bool(METAUX_COUTEUX & set(_extraire_symboles(formule)))
+def _evaluation_de_repli(proprietes: dict) -> EvaluationCatalyseur:
+    """Évaluation déterministe minimale (LLM indisponible), basée sur le référentiel objectif."""
+    categorie = proprietes["categorie_cout"]
+    acceptable = categorie == "faible" and proprietes["donnees_completes"]
     return EvaluationCatalyseur(
-        durabilite="Évaluation simplifiée (LLM indisponible) : basée sur le coût des métaux constitutifs.",
-        stabilite_electrochimique="Non évaluée finement (LLM indisponible).",
-        cout="Métal noble ou coûteux." if couteux else "Métal relativement abondant et peu coûteux.",
-        decision="rejete" if couteux else "accepte",
-        feedback="Privilégier des métaux abondants et peu coûteux (éviter les métaux nobles)." if couteux else "",
+        durabilite=f"Évaluation simplifiée (LLM indisponible) : abondance = {proprietes['abondance']}.",
+        stabilite_electrochimique=proprietes["stabilite_co2rr"],
+        cout=f"Catégorie de coût : {categorie} ({_fmt_cout(proprietes['cout_usd_kg'])}).",
+        decision="accepte" if acceptable else "rejete",
+        feedback=""
+        if acceptable
+        else "Privilégier des métaux de coût faible, abondants et documentés dans le référentiel.",
     )
 
 
@@ -342,22 +438,26 @@ def noeud_evaluateur(state: CatalystState) -> dict:
     formule = candidat["formule"]
     energie = float(candidat["energie_adsorption"])
     activite_ok = score >= SEUIL_ACTIVITE
+    proprietes = obtenir_proprietes_metal(formule)
 
     try:
         evaluation = _interroger(
             EvaluationCatalyseur,
             "Tu es un expert en électrocatalyse durable. Tu évalues un catalyseur pour la CO2RR sur "
-            "la durabilité, la stabilité électrochimique et le coût. Sois précis et rigoureux. "
+            "la durabilité, la stabilité électrochimique et le coût. "
+            "Appuie-toi EXCLUSIVEMENT sur ces données physico-chimiques fournies. "
+            "Si une donnée est 'non documenté', mentionne-le explicitement sans inventer de chiffre. "
             "Le critère d'activité est déjà tranché par un calcul : ne le remets pas en cause.",
             f"Objectif : {state.get('objectif', '')}\n"
             f"Catalyseur : {formule}, facette {candidat.get('facette', 'n/d')}\n"
             f"Énergie d'adsorption : {energie:+.3f} eV | Score de Sabatier : {score:.3f}\n"
-            f"Critère d'activité (score >= {SEUIL_ACTIVITE}) : {'satisfait' if activite_ok else 'NON satisfait'}\n"
+            f"Critère d'activité (score >= {SEUIL_ACTIVITE}) : {'satisfait' if activite_ok else 'NON satisfait'}\n\n"
+            f"Données physico-chimiques objectives (référentiel) :\n{_formater_proprietes(proprietes)}\n\n"
             "Décide 'accepte' seulement si durabilité, stabilité et coût sont globalement acceptables.",
         )
         origine = "LLM"
     except Exception as erreur:
-        evaluation = _evaluation_de_repli(formule)
+        evaluation = _evaluation_de_repli(proprietes)
         origine = f"repli ({type(erreur).__name__})"
 
     accepte = activite_ok and evaluation.decision == "accepte"
@@ -367,6 +467,7 @@ def noeud_evaluateur(state: CatalystState) -> dict:
         "decision_durabilite": decision,
         "candidat_selectionne": {
             **candidat,
+            "proprietes_objectives": proprietes,
             "evaluation": {
                 "durabilite": evaluation.durabilite,
                 "stabilite_electrochimique": evaluation.stabilite_electrochimique,
@@ -403,6 +504,8 @@ def noeud_evaluateur(state: CatalystState) -> dict:
 
     mise_a_jour["historique_logs"] = _logs(
         state, "evaluateur",
+        f"Données objectives : coût = {proprietes['categorie_cout']} ({_fmt_cout(proprietes['cout_usd_kg'])}), "
+        f"abondance = {proprietes['abondance']}.",
         f"Coût : {evaluation.cout}",
         f"Stabilité : {evaluation.stabilite_electrochimique}",
         resume,
@@ -424,18 +527,31 @@ def noeud_rapport(state: CatalystState) -> dict:
     rejetes = state.get("candidats_rejetes", [])
     formule = candidat.get("formule", "aucun")
 
+    proprietes = candidat.get("proprietes_objectives") or (obtenir_proprietes_metal(formule) if candidat else {})
+    source = candidat.get("source", "n/d")
+    source_reelle = source == SOURCE_REELLE
+    type_energie = candidat.get("type_energie", "n/d")
+    equation = candidat.get("equation", NON_DOCUMENTE)
+    pub_id = candidat.get("pub_id", NON_DOCUMENTE)
+    donnees_objectives = _formater_proprietes(proprietes) if proprietes else "Aucune donnée objective disponible."
+
     try:
         redaction = _interroger(
             RedactionRapport,
             "Tu es un chercheur en électrocatalyse et tu rédiges la synthèse d'un rapport scientifique en français. "
-            "N'invente aucune valeur numérique : appuie-toi uniquement sur les données fournies.",
+            "N'invente aucune valeur numérique : appuie-toi uniquement sur les données fournies. "
+            "Si une donnée est 'non documenté', mentionne-le sans inventer. "
+            "Précise la provenance des données (calcul DFT réel ou jeu de secours).",
             f"Objectif : {state.get('objectif', '')}\n"
             f"Verdict : {'catalyseur validé' if accepte else 'aucun catalyseur validé après ' + str(iteration) + ' itération(s)'}\n"
             f"Candidat : {formule} (facette {candidat.get('facette', 'n/d')})\n"
             f"E_ads : {_fmt(candidat.get('energie_adsorption'))} eV | Score de Sabatier : {_fmt(score, 4)}\n"
-            f"Durabilité : {evaluation.get('durabilite', 'n/d')}\n"
-            f"Stabilité : {evaluation.get('stabilite_electrochimique', 'n/d')}\n"
-            f"Coût : {evaluation.get('cout', 'n/d')}\n"
+            f"Source des données : {source} | Type d'énergie : {type_energie}\n"
+            f"Équation : {equation} | pub_id : {pub_id}\n"
+            f"Données physico-chimiques objectives :\n{donnees_objectives}\n"
+            f"Évaluation durabilité : {evaluation.get('durabilite', 'n/d')}\n"
+            f"Évaluation stabilité : {evaluation.get('stabilite_electrochimique', 'n/d')}\n"
+            f"Évaluation coût : {evaluation.get('cout', 'n/d')}\n"
             f"Candidats rejetés : {', '.join(rejetes) if rejetes else 'aucun'}",
         )
         resume, justification, perspectives = redaction.resume, redaction.justification_durabilite, redaction.perspectives
@@ -462,15 +578,38 @@ def noeud_rapport(state: CatalystState) -> dict:
     ]
 
     if candidat:
+        provenance = (
+            f"{source} (données DFT réelles issues de l'API)"
+            if source_reelle
+            else f"{source} (jeu de secours intégré, non issu de l'API)"
+        )
         lignes += [
             "| Propriété | Valeur |",
             "|---|---|",
-            f"| Formule | {formule} |",
-            f"| Facette | {candidat.get('facette', 'n/d')} |",
-            f"| Adsorbat | {candidat.get('adsorbat', 'n/d')} |",
+            f"| Formule | {_cellule(formule)} |",
+            f"| Facette | {_cellule(candidat.get('facette', 'n/d'))} |",
+            f"| Adsorbat | {_cellule(candidat.get('adsorbat', 'n/d'))} |",
             f"| Énergie d'adsorption | {_fmt(candidat.get('energie_adsorption'))} eV |",
-            f"| Source des données | {candidat.get('source', 'n/d')} |",
+            f"| Type d'énergie | {_cellule(LIBELLES_TYPE_ENERGIE.get(type_energie, type_energie))} |",
+            f"| Source des données | {_cellule(provenance)} |",
+            f"| Équation / Référence (pub_id) | {_cellule(equation)} (pub_id : {_cellule(pub_id)}) |",
+            f"| Coût du métal (cas le plus défavorable) | {_fmt_cout(proprietes.get('cout_usd_kg'))} |",
+            f"| Catégorie de coût | {_cellule(proprietes.get('categorie_cout', 'inconnu'))} |",
+            f"| Abondance | {_cellule(proprietes.get('abondance', 'inconnu'))} |",
+            f"| Stabilité électrochimique (référentiel objectif) | {_cellule(proprietes.get('stabilite_co2rr', NON_DOCUMENTE))} |",
         ]
+        if not source_reelle:
+            lignes += [
+                "",
+                "> ⚠️ Les valeurs proviennent du jeu de secours intégré (valeurs représentatives de la littérature), "
+                "et non d'un calcul DFT récupéré via Catalysis-Hub.",
+            ]
+        if type_energie != TYPE_ADSORPTION:
+            lignes += [
+                "",
+                "> ⚠️ L'énergie correspond à une réaction générale et non à une adsorption simple depuis la phase "
+                "gazeuse : le score de Sabatier doit être interprété avec prudence.",
+            ]
     else:
         lignes.append("Aucun candidat exploitable n'a pu être obtenu.")
 
@@ -501,6 +640,9 @@ def noeud_rapport(state: CatalystState) -> dict:
         f"- **Durabilité :** {evaluation.get('durabilite', 'n/d')}",
         f"- **Stabilité électrochimique :** {evaluation.get('stabilite_electrochimique', 'n/d')}",
         f"- **Coût :** {evaluation.get('cout', 'n/d')}",
+        "",
+        "### Données objectives par métal (référentiel)",
+        donnees_objectives,
         "",
         "## 6. Candidats écartés",
         ", ".join(rejetes) if rejetes else "Aucun.",
