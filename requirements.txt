@@ -1,0 +1,10 @@
+streamlit>=1.36
+langgraph>=0.2.60
+langchain-core>=0.3.30
+langchain-google-genai>=2.1.0
+pydantic>=2.7
+ase>=3.23
+requests>=2.31
+pandas>=2.0
+matplotlib>=3.8
+numpy>=1.26
