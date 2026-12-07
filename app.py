@@ -35,11 +35,18 @@ except Exception as erreur_import:  # dépendance manquante, fichier absent, etc
             "et que `pip install -r requirements.txt` a été exécuté.")
     st.stop()
 
+# Nom du modèle réellement utilisé par les agents (import séparé : une absence de
+# cette constante ne doit pas empêcher l'application de démarrer).
+try:
+    from agents import MODELE_LLM
+except Exception:
+    MODELE_LLM = None
+
 # --------------------------------------------------------------------------- #
 # Constantes et style
 # --------------------------------------------------------------------------- #
 PRESETS = {
-    "🧪 Standard": "Trouver un catalyseur performant, stable et peu coûteux pour la réduction du CO2 en éthylène",
+    "🧪 Standard": "Trouver un catalyseur performant, stable et peu coûteux pour la réduction électrochimique du CO2 en CO",
     "💶 Contrainte coût strict": "Identifier un catalyseur abondant à moins de 50 USD/kg pour la réduction électrochimique du CO2",
     "🚫 Test Gardien (hors-sujet)": "Donne-moi la recette du couscous marocain",
 }
@@ -54,6 +61,14 @@ ETAPES = [
 ]
 
 COULEUR_TEXTE = "#7d8590"  # gris neutre lisible en thème clair comme sombre
+
+AVERTISSEMENT_SABATIER = (
+    "**Avertissement scientifique.** Le score de Sabatier calculé à partir de l'énergie d'adsorption du CO est un "
+    "indicateur de pré-sélection (screening) : il ne prouve ni l'activité catalytique expérimentale ni la sélectivité "
+    "vers le CO. Cette dernière dépend aussi du potentiel appliqué, de l'électrolyte, de la compétition avec la "
+    "réaction de dégagement d'hydrogène (HER), de la stabilité et de la morphologie réelle du matériau. Toute "
+    "conclusion doit être confirmée par des calculs plus complets et par l'expérience."
+)
 
 st.markdown(
     """
@@ -170,7 +185,7 @@ with st.sidebar:
     st.subheader("⚙️ Paramètres scientifiques")
     with st.container(border=True):
         st.markdown(
-            f"**Modèle :** Gemini 2.5 Flash  \n"
+            f"**Modèle :** {md(MODELE_LLM) if MODELE_LLM else 'non défini (agents.MODELE_LLM)'}  \n"
             f"**Optimum Sabatier CO :** {E_OPTIMUM_EV} eV  \n"
             f"**Seuil d'activité :** {SEUIL_ACTIVITE}  \n"
             f"**Max itérations :** {ITERATIONS_MAX}"
@@ -431,6 +446,7 @@ def afficher_resultats(etat: dict, duree: float) -> None:
                     st.warning(f"**Feedback de l'évaluateur :** {etat['feedback']}")
                 if candidat.get("justification_selection"):
                     st.caption(f"Justification de la sélection : {candidat['justification_selection']}")
+                st.info(AVERTISSEMENT_SABATIER)
             else:
                 st.warning("Aucun candidat exploitable n'a été obtenu.")
 
@@ -457,6 +473,7 @@ def afficher_resultats(etat: dict, duree: float) -> None:
             plt.close(fig)
             st.caption("Les croix rouges sont des candidats dont l'énergie n'est pas une adsorption CO vérifiée : "
                        "le score de Sabatier est bloqué à 0.0 et ils sont rejetés par l'évaluateur.")
+            st.info(AVERTISSEMENT_SABATIER)
 
     # --- Onglet 3 ---------------------------------------------------------- #
     with onglets[2]:
@@ -464,13 +481,27 @@ def afficher_resultats(etat: dict, duree: float) -> None:
         if not structure:
             st.info("Structure ASE non disponible pour ce candidat.")
         else:
+            symbole_modele = structure.get("symbole", "n/d")
+            st.warning(
+                f"**Approximation monométallique, pas une structure d'alliage validée.** La structure ci-dessous "
+                f"modélise uniquement un slab du métal constitutif **{md(symbole_modele)}**, utilisé comme "
+                f"représentation simplifiée du candidat **{md(candidat.get('formule', 'n/d'))}**. Elle ne représente "
+                "ni la composition, ni l'ordre atomique, ni la structure cristallographique réelle d'un alliage ou "
+                "d'un composé, et aucune donnée cristallographique validée n'a été utilisée pour la construire. "
+                "Elle sert uniquement d'illustration géométrique : les énergies et scores affichés ailleurs ne "
+                "proviennent pas de cette structure."
+            )
             m1, m2, m3 = st.columns(3)
             m1.metric("Nombre d'atomes", structure.get("nombre_atomes", "n/d"))
             m2.metric("Paramètre de maille a", f"{structure.get('parametre_maille', 'n/d')} Å")
-            m3.metric("Métal modélisé", structure.get("symbole", "n/d"))
-            st.write(f"**Dimensions de la cellule :** {structure.get('dimensions_cellule', 'n/d')} Å  ·  "
-                     "slab fcc(111), 2×2×3, vide de 10 Å")
+            m3.metric("Métal modélisé", symbole_modele)
             positions, symboles, origine_pos = extraire_positions(structure)
+            if origine_pos.startswith("reconstruites"):
+                description_slab = "slab fcc(111), 2×2×3, vide de 10 Å (reconstruit avec ASE)"
+            else:
+                description_slab = "positions lues dans la structure générée par le pipeline"
+            st.write(f"**Dimensions de la cellule :** {structure.get('dimensions_cellule', 'n/d')} Å  ·  "
+                     f"{description_slab}")
             if positions is None:
                 st.warning("Positions atomiques indisponibles.")
             else:
@@ -480,7 +511,7 @@ def afficher_resultats(etat: dict, duree: float) -> None:
                 fig = figure_structure(positions, couches)
                 st.pyplot(fig, use_container_width=True)
                 plt.close(fig)
-                st.caption(f"Positions {origine_pos}.")
+                st.caption(f"Positions {origine_pos}. Approximation monométallique de {symbole_modele}.")
                 st.dataframe(
                     pd.DataFrame({"élément": symboles, "x (Å)": positions[:, 0].round(3),
                                   "y (Å)": positions[:, 1].round(3), "z (Å)": positions[:, 2].round(3),
@@ -493,6 +524,7 @@ def afficher_resultats(etat: dict, duree: float) -> None:
         rapport = etat.get("rapport_final", "")
         if rapport:
             st.markdown(rapport)
+            st.info(AVERTISSEMENT_SABATIER)
             st.download_button("⬇️ Télécharger le rapport (.md)", data=rapport.encode("utf-8"),
                                file_name="rapport_co2rr.md", mime="text/markdown")
         else:
