@@ -29,7 +29,7 @@ from tools_chemistry import (
     rechercher_catalyseurs_catalysishub,
 )
 
-MODELE_LLM = "gemini-2.5-flash"
+MODELE_LLM = "gemini-3.5-flash-lite"
 SEUIL_ACTIVITE = 0.65
 ITERATIONS_MAX = 3
 LIMITE_CANDIDATS = 10
@@ -90,7 +90,7 @@ def _get_llm() -> ChatGoogleGenerativeAI:
     cle = os.environ.get("GEMINI_API_KEY")
     if not cle:
         raise EnvironmentError("Variable d'environnement GEMINI_API_KEY absente.")
-    return ChatGoogleGenerativeAI(model=MODELE_LLM, google_api_key=cle, temperature=0)
+    return ChatGoogleGenerativeAI(model=MODELE_LLM, google_api_key=cle)
 
 
 def _interroger(schema: type[BaseModel], systeme: str, utilisateur: str) -> BaseModel:

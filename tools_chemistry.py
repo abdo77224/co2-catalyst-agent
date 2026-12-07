@@ -5,6 +5,7 @@ Sur Google Colab, installer d'abord les dépendances :
     !pip install ase requests
 """
 
+import os
 import json
 import math
 import re
@@ -14,8 +15,8 @@ import requests
 from ase.build import fcc111
 from ase.data import atomic_numbers, reference_states
 
-CATALYSIS_HUB_URL = "http://api.catalysis-hub.org/graphql"
-TIMEOUT_API_SECONDES = 8
+CATALYSIS_HUB_URL = "https://api-catalysis-hub.slac.stanford.edu/graphql"
+TIMEOUT_API_SECONDES = 20
 E_OPTIMUM_EV = -0.67      # Optimum de Sabatier pour l'adsorption de CO (eV)
 SIGMA_SABATIER_EV = 0.35  # Largeur de la gaussienne (eV)
 
@@ -238,7 +239,7 @@ def _est_adsorption_gazeuse(reactants, products, adsorbat_etoile: str, energie: 
 
 def _construire_equation(noeud: dict) -> str:
     """Utilise l'équation fournie par l'API, sinon la reconstruit depuis reactants/products."""
-    equation = noeud.get("equation")
+    equation = noeud.get("Equation") or noeud.get("equation")
     if equation:
         return str(equation)
     reactifs = _cles_especes(noeud.get("reactants"))
@@ -256,7 +257,7 @@ def _requete_graphql(adsorbat_etoile: str, premiers: int) -> list[dict]:
         edges {
           node {
             pubId
-            equation
+            Equation
             surfaceComposition
             chemicalComposition
             facet
@@ -269,9 +270,13 @@ def _requete_graphql(adsorbat_etoile: str, premiers: int) -> list[dict]:
     }
     """ % (premiers, adsorbat_etoile)
 
+    cle_api = os.environ.get("CATALYSIS_HUB_API_KEY")
+    headers = {"X-API-Key": cle_api} if cle_api else {}
+
     reponse = requests.post(
         CATALYSIS_HUB_URL,
         json={"query": requete},
+        headers=headers,
         timeout=TIMEOUT_API_SECONDES,
     )
     reponse.raise_for_status()
