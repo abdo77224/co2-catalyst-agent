@@ -76,9 +76,25 @@ class EvaluationCatalyseur(BaseModel):
 
 
 class RedactionRapport(BaseModel):
-    resume: str = Field(description="Résumé exécutif de 3 à 5 phrases.")
-    justification_durabilite: str = Field(description="Justification scientifique de la durabilité du catalyseur retenu (ou des limites s'il n'est pas validé).")
-    perspectives: str = Field(description="Perspectives et vérifications expérimentales/DFT recommandées, en 2 à 4 phrases.")
+    resume: str = Field(
+        description=(
+            "Résumé exécutif de 3 à 5 phrases. Le travail est une présélection informatique : n'emploie jamais "
+            "« catalyseur validé » ni « validation expérimentale » comme si une expérience avait été réalisée."
+        )
+    )
+    justification_durabilite: str = Field(
+        description=(
+            "Justification de la durabilité du candidat retenu selon les critères de présélection informatique "
+            "(ou des limites s'il n'est pas retenu), fondée uniquement sur les données fournies. "
+            "Ne présente jamais le candidat comme expérimentalement validé."
+        )
+    )
+    perspectives: str = Field(
+        description=(
+            "Perspectives et vérifications expérimentales/DFT recommandées, en 2 à 4 phrases, présentées comme "
+            "des étapes futures à réaliser et jamais comme déjà effectuées."
+        )
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -622,9 +638,12 @@ def noeud_rapport(state: CatalystState) -> dict:
             "Tu es un chercheur en électrocatalyse et tu rédiges la synthèse d'un rapport scientifique en français. "
             "N'invente aucune valeur numérique : appuie-toi uniquement sur les données fournies. "
             "Si une donnée est 'non documenté', mentionne-le sans inventer. "
-            "Précise la provenance des données (calcul DFT réel ou jeu de secours).",
+            "Précise la provenance des données (calcul DFT réel ou jeu de secours). "
+            "Il s'agit d'une présélection informatique : n'écris jamais qu'un catalyseur est « validé » ni qu'une "
+            "validation expérimentale a été réalisée ; parle de « candidat retenu selon les critères de "
+            "présélection informatique ».",
             f"Objectif : {state.get('objectif', '')}\n"
-            f"Verdict : {'catalyseur validé' if accepte else 'aucun catalyseur validé après ' + str(iteration) + ' itération(s)'}\n"
+            f"Verdict : {'candidat retenu selon les critères de présélection informatique' if accepte else 'aucun candidat retenu selon les critères de présélection après ' + str(iteration) + ' itération(s)'}\n"
             f"Candidat : {formule} (facette {candidat.get('facette', 'n/d')})\n"
             f"E_ads : {_fmt(candidat.get('energie_adsorption'))} eV | Score de Sabatier : {score_texte}\n"
             f"Source des données : {source} | Type d'énergie : {type_energie}\n"
@@ -638,19 +657,19 @@ def noeud_rapport(state: CatalystState) -> dict:
         resume, justification, perspectives = redaction.resume, redaction.justification_durabilite, redaction.perspectives
     except Exception:
         resume = (
-            f"Le candidat {formule} a été {'validé' if accepte else 'identifié comme meilleur candidat sans validation complète'} "
+            f"Le candidat {formule} a été {'retenu selon les critères de présélection informatique' if accepte else 'identifié comme meilleur candidat sans satisfaire tous les critères de présélection'} "
             f"après {iteration} itération(s)."
         )
         justification = evaluation.get("durabilite", "Justification non disponible (LLM indisponible).")
         perspectives = "Confirmer par des calculs DFT complets et des tests électrochimiques expérimentaux."
 
-    titre_candidat = "Catalyseur retenu" if accepte else "Meilleur candidat (non validé)"
+    titre_candidat = "Candidat retenu – présélection informatique" if accepte else "Meilleur candidat identifié (non retenu)"
     lignes = [
         "# Rapport de découverte de catalyseur : CO2RR",
         "",
         f"**Objectif :** {state.get('objectif', '')}  ",
         f"**Itérations effectuées :** {iteration}  ",
-        f"**Verdict :** {'Catalyseur validé' if accepte else 'Aucun catalyseur validé'}",
+        f"**Verdict :** {'Candidat retenu – présélection informatique' if accepte else 'Aucun candidat retenu selon les critères de présélection'}",
         "",
         "## 1. Résumé",
         resume,

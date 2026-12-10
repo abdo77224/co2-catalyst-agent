@@ -162,21 +162,15 @@ def choisir_preset(texte: str) -> None:
     st.session_state["objectif"] = texte
 
 
+# Chargement automatique de la clé Gemini (environnement, st.secrets ou secrets Colab), avant
+# toute exécution du pipeline : aucune saisie ni affichage dans l'interface. Sans clé, les nœuds
+# utilisent leurs replis déterministes (sans LLM).
+cle, _origine = trouver_cle_gemini()
+if cle:
+    os.environ["GEMINI_API_KEY"] = cle
+
 with st.sidebar:
     st.header("🧪 CO2RR Agent")
-
-    st.subheader("🔑 Clé API Gemini")
-    cle, origine = trouver_cle_gemini()
-    if cle:
-        os.environ["GEMINI_API_KEY"] = cle
-        st.success(f"Clé détectée ({origine}).")
-    else:
-        saisie = st.text_input("GEMINI_API_KEY", type="password", placeholder="Collez votre clé ici")
-        if saisie.strip():
-            os.environ["GEMINI_API_KEY"] = saisie.strip()
-            st.success("Clé enregistrée pour cette session.")
-        else:
-            st.warning("Clé absente : les nœuds utiliseront leurs replis déterministes (sans LLM).")
 
     st.subheader("🎯 Exemples d'objectifs")
     for libelle, texte in PRESETS.items():
@@ -397,10 +391,12 @@ def afficher_resultats(etat: dict, duree: float) -> None:
             st.info(etat.get("rapport_final", "Requête rejetée par le Gardien."))
         else:
             if accepte:
-                st.markdown('<span class="badge badge-ok">✅ Catalyseur validé</span>', unsafe_allow_html=True)
+                st.markdown('<span class="badge badge-ok">✅ Candidat retenu – présélection informatique</span>', unsafe_allow_html=True)
             else:
-                st.markdown('<span class="badge badge-warn">⚠️ Non validé</span>', unsafe_allow_html=True)
+                st.markdown('<span class="badge badge-warn">⚠️ Candidat non retenu – présélection informatique</span>', unsafe_allow_html=True)
             st.caption(f"{etat.get('iteration', 0)} itération(s) sur {ITERATIONS_MAX} max · {duree:.1f} s")
+            st.caption("Décision prise selon les critères du modèle (données Catalysis-Hub, score de Sabatier, "
+                       "coût, stabilité) : il s'agit d'une présélection informatique, sans validation expérimentale.")
 
             if candidat:
                 valide = bool(candidat.get("sabatier_valide"))
